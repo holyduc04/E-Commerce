@@ -1,0 +1,218 @@
+@startuml
+title ecom-final - End-to-End Sequence Flows
+
+autonumber
+hide footbox
+skinparam backgroundColor #FFFFFF
+skinparam shadowing false
+skinparam sequence {
+  ArrowColor #2F3A4A
+  ActorBorderColor #2563EB
+  ActorBackgroundColor #EFF6FF
+  ParticipantBorderColor #CBD5E1
+  ParticipantBackgroundColor #F8FAFC
+  LifeLineBorderColor #94A3B8
+  LifeLineBackgroundColor #E2E8F0
+  BoxBorderColor #CBD5E1
+  BoxBackgroundColor #F8FAFC
+}
+
+actor User as U
+participant "Web Frontend\n(React)" as FE
+participant "API Gateway\n(Nginx)" as GW
+
+box "Django REST Microservices" #F8FAFC
+participant "User Service" as US
+participant "Product Service" as PS
+participant "Cart Service" as CS
+participant "Order Service" as OS
+participant "Payment Service" as PayS
+participant "Shipping Service" as SS
+participant "Interaction Service" as IS
+end box
+
+box "Service Databases" #F1F5F9
+database "User DB" as UserDB
+database "Product DB" as ProductDB
+database "Cart DB" as CartDB
+database "Order DB" as OrderDB
+database "Payment DB" as PaymentDB
+database "Shipping DB" as ShippingDB
+database "Interaction DB" as InteractionDB
+end box
+
+== 1. User login (user-service) ==
+
+U -> FE: Enter username/email + password
+FE -> GW: POST /api/auth/login/
+GW -> US: POST /auth/login/
+US -> UserDB: Validate credentials
+UserDB --> US: User record
+
+alt Valid credentials
+  US -> US: Generate JWT access + refresh
+  US --> GW: 200 OK\n{access, refresh, user}
+  GW --> FE: 200 OK\nJWT tokens
+  FE --> U: Login success
+else Invalid credentials
+  US --> GW: 400/401 Unauthorized
+  GW --> FE: Login error
+  FE --> U: Show invalid login message
+end
+
+== 2. Xem san pham (product-service) ==
+
+U -> FE: Open product list / product detail
+FE -> GW: GET /api/products/\nor GET /api/products/{product_id}/
+GW -> PS: GET /products/\nor GET /products/{product_id}/
+PS -> ProductDB: Query active products\nand category data
+ProductDB --> PS: Product data
+PS --> GW: 200 OK\nProductList / ProductDetail
+GW --> FE: Product response
+FE --> U: Render product UI
+
+opt Log product view event
+  FE -> GW: POST /api/interactions/\n{user_id, product_id, action="view"}
+  GW -> IS: POST /interactions/
+  IS -> InteractionDB: Save Interaction(view)
+  InteractionDB --> IS: Saved
+  IS --> GW: 201 Created
+  GW --> FE: Event logged
+end
+
+== 3. Add to cart (cart-service) ==
+
+U -> FE: Click "Add to Cart"
+FE -> GW: POST /api/cart/add/\nAuthorization: Bearer access_token\n{product_id, quantity}
+GW -> CS: POST /cart/add/
+CS -> CS: Extract user_id from JWT
+
+CS -> PS: GET /products/{product_id}/
+PS -> ProductDB: Check product exists,\nactive, stock, price
+ProductDB --> PS: Product detail
+PS --> CS: Product info
+
+alt Product valid and in stock
+  CS -> CartDB: Get or create cart
+  CS -> CartDB: Create/update CartItem
+  CS -> IS: POST /interactions/\n{action="add_to_cart"}
+  IS -> InteractionDB: Save Interaction(add_to_cart)
+  InteractionDB --> IS: Saved
+  IS --> CS: 201 Created
+  CartDB --> CS: Updated cart
+  CS --> GW: 201 Created\nCart payload
+  GW --> FE: Updated cart
+  FE --> U: Show cart updated
+else Product missing or out of stock
+  CS --> GW: 400/404 Error
+  GW --> FE: Add-to-cart error
+  FE --> U: Show error message
+end
+
+== 4. Tao order (order-service) ==
+
+U -> FE: Submit checkout form
+FE -> GW: POST /api/orders/create/\nAuthorization: Bearer access_token\n{shipping info, payment_method}
+GW -> OS: POST /orders/create/
+OS -> OS: Validate order payload\nand extract user_id
+
+OS -> CS: GET /cart/\nAuthorization: Bearer access_token
+CS -> CartDB: Load current cart + items
+CartDB --> CS: Cart payload
+CS --> OS: Cart data
+
+alt Cart has items
+  OS -> OS: Calculate total_price
+  OS -> OrderDB: Create Order(status="pending")
+  OS -> OrderDB: Bulk create OrderItems
+  OrderDB --> OS: order_id
+else Empty cart or cart unavailable
+  OS --> GW: 400/503 Error
+  GW --> FE: Checkout error
+  FE --> U: Show checkout error
+end
+
+== 5. Thanh toan (payment-service) ==
+
+OS -> PayS: POST /payment/pay/\n{order_id, amount, method}
+PayS -> PaymentDB: Check existing payment by order_id
+
+alt Existing successful payment
+  PaymentDB --> PayS: Existing Payment(success)
+  PayS --> OS: 201 Created\nExisting transaction_id
+else New payment
+  PayS -> PayS: Generate transaction_id\nSimulate gateway result
+  PayS -> PaymentDB: Create Payment(status=success/failed)
+  PaymentDB --> PayS: Payment record
+  PayS --> OS: 201 Created\n{transaction_id, status}
+end
+
+alt Payment success
+  OS -> OrderDB: Update Order(status="paid")
+  OrderDB --> OS: Saved
+else Payment failed
+  OS -> OrderDB: Update Order(status="cancelled")
+  OrderDB --> OS: Saved
+  OS --> GW: 402 Payment Required\npayment_failed
+  GW --> FE: Payment failed response
+  FE --> U: Show payment failed
+end
+
+== 6. Giao hang (shipping-service) ==
+
+OS -> SS: POST /shipping/create/\n{order_id, address, recipient_name, recipient_phone}
+SS -> ShippingDB: Check shipment by order_id
+
+alt Shipment does not exist
+  SS -> SS: Generate tracking_code\nand estimated_days
+  SS -> ShippingDB: Create Shipment(status="processing")
+  SS -> ShippingDB: Create ShipmentTracking(processing)
+  ShippingDB --> SS: Shipment payload
+  SS --> OS: 201 Created\n{tracking_code, status}
+  OS -> OrderDB: Update Order(status="shipping")
+else Shipment already exists
+  SS --> OS: 400 shipment_already_exists
+end
+
+OS -> CS: DELETE /cart/clear/\nAuthorization: Bearer access_token
+CS -> CartDB: Delete cart items
+CartDB --> CS: Cart cleared
+CS --> OS: 200 OK
+
+loop For each ordered item
+  OS -> IS: POST /interactions/\n{action="purchase", product_id}
+  IS -> InteractionDB: Save Interaction(purchase)
+  InteractionDB --> IS: Saved
+  IS --> OS: 201 Created
+end
+
+OS --> GW: 201 Created\n{order, transaction_id, tracking_code}
+GW --> FE: Order confirmation
+FE --> U: Show success screen
+
+== Shipping status updates ==
+
+U -> FE: Check shipment status
+FE -> GW: GET /api/shipping/status/{order_id}/
+GW -> SS: GET /shipping/status/{order_id}/
+SS -> ShippingDB: Query shipment + tracking history
+ShippingDB --> SS: Shipment status
+SS --> GW: 200 OK
+GW --> FE: Tracking response
+FE --> U: Render tracking timeline
+
+opt Admin/staff updates shipment status
+  U -> FE: Update shipment status
+  FE -> GW: PUT /api/shipping/{shipment_id}/update/\n{status, location, note}
+  GW -> SS: PUT /shipping/{shipment_id}/update/
+  SS -> ShippingDB: Update Shipment status\nCreate tracking event
+  ShippingDB --> SS: Saved
+  SS -> OS: POST /orders/internal/update-status/\n{order_id, shipment_status}
+  OS -> OrderDB: Sync order status\nshipping/delivered/cancelled
+  OrderDB --> OS: Saved
+  OS --> SS: 200 OK
+  SS --> GW: 200 OK\nUpdated shipment
+  GW --> FE: Shipment updated
+end
+
+@enduml
